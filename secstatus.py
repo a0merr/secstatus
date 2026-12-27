@@ -165,6 +165,7 @@ def sparkline(now):
 
 SECRET_FLAGS = {"-H", "--header", "-u", "--user", "--password", "--pass", "--token",
                 "--api-key", "--oauth2-bearer", "-b", "--cookie"}
+USER_PASS = re.compile(r"^(-u|--user=)([^:\s]+):\S+$")  # curl -uname:password, written as one argument
 SECRET_KV = re.compile(r"(?i)((?:token|key|secret|pass(?:word|wd)?|auth\w*|sig\w*|session)=)[^&\s]+")
 BEARER = re.compile(r"(?i)\b(bearer|basic)\s+\S+")
 URL_CREDS = re.compile(r"://[^/@\s]+@")
@@ -177,6 +178,10 @@ def redact(args):
         if hide_next:
             out.append("<redacted>")
             hide_next = False
+            continue
+        joined = USER_PASS.match(a)
+        if joined:
+            out.append(f"{joined[1]}{joined[2]}:<redacted>")
             continue
         flag, eq, _ = a.partition("=")
         if flag in SECRET_FLAGS:
@@ -243,13 +248,25 @@ tracepoint:sock:inet_sock_set_state
 ebpf = {"status": "off", "events": {}, "count": 0}
 
 
+UNSAFE_NAME = re.compile(r"[^\w .:+/()-]")
+
+
+def safe_name(name):
+    """A process picks its own name (prctl PR_SET_NAME), so treat it as untrusted input.
+
+    Names go into conky.txt, which Conky parses and *runs* ("${exec ...}" fits in the kernel's
+    15 characters), and into the status file, where a newline or ';' would forge a field.
+    """
+    return UNSAFE_NAME.sub("_", name) or "?"
+
+
 def proc_name(pid, fallback):
     """Main-process name (comm in eBPF is the *thread*, e.g. 'Socket Thread')."""
     try:
-        with open(f"/proc/{pid}/comm") as f:
-            return f.read().strip() or fallback
+        with open(f"/proc/{pid}/comm", errors="replace") as f:
+            return safe_name(f.read().strip() or fallback)
     except OSError:
-        return fallback  # process already exited
+        return safe_name(fallback)  # process already exited
 
 
 def parse_bpf_line(line):
@@ -322,7 +339,7 @@ def listeners():
         if len(p) < 5:
             continue
         m = PROC_RE.search(line)
-        socks[f"{p[0]} {p[4]}"] = (m.group(1), int(m.group(2))) if m else ("?", 0)
+        socks[f"{p[0]} {p[4]}"] = (safe_name(m.group(1)), int(m.group(2))) if m else ("?", 0)
     return socks
 
 
@@ -391,7 +408,7 @@ def outbound():
                 continue
         except ValueError:
             continue
-        conns.setdefault(m.group(1), (peer, int(m.group(2))))
+        conns.setdefault(safe_name(m.group(1)), (peer, int(m.group(2))))
     return conns
 
 
